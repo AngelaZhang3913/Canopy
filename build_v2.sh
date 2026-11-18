@@ -1,5 +1,5 @@
 pushd ~/ConstrainedOrca
-    g++ -pthread src/orca-server-mahimahi_v2.cc src/flow.cc -o orca-server-mahimahi_v2
+    g++ -std=c++11 -pthread src/orca-server-mahimahi_v2.cc src/ccbench_features.cc src/flow.cc -o orca-server-mahimahi_v2
     g++ -pthread src/tcp_eval.cc src/flow.cc -o tcp_eval
     g++ -pthread src/real_world.cc src/flow.cc -o real_world
     g++ src/client.c -o client

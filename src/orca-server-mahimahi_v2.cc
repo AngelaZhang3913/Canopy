@@ -25,14 +25,51 @@
   SOFTWARE.
 */
 
+#include <cmath>
 #include <cstdlib>
+#include <vector>
 #include <sys/select.h>
+#include "ccbench_features.h"
 #include "define_v2.h"
 #include <time.h>
 
 //#define CHANGE_TARGET 1
 #define MAX_CWND 10000
 #define MIN_CWND 4
+
+namespace {
+
+enum class CcBenchMode { disabled, log, append };
+CcBenchMode ccbench_mode = CcBenchMode::disabled;
+double ccbench_bandwidth_mbps = 0.0;
+ccbench::Clock::time_point ccbench_trace_start;
+
+bool configure_ccbench()
+{
+    const char *mode = getenv("C3_CCBENCH_FEATURES");
+    if (mode == nullptr || *mode == '\0')
+        return true;
+    if (strcmp(mode, "log") == 0)
+        ccbench_mode = CcBenchMode::log;
+    else if (strcmp(mode, "append") == 0)
+        ccbench_mode = CcBenchMode::append;
+    else {
+        fprintf(stderr, "C3_CCBENCH_FEATURES must be log or append\n");
+        return false;
+    }
+
+    // Extract the bandwidth mbps: the fixed-rate training launcher names its traces wired<Mbps>.
+    const char *rate = strncmp(downlink, "wired", 5) == 0 ? downlink + 5 : "";
+    if (*rate != '\0' && rate[strspn(rate, "0123456789")] == '\0')
+        ccbench_bandwidth_mbps = strtod(rate, nullptr);
+    if (!std::isfinite(ccbench_bandwidth_mbps) || ccbench_bandwidth_mbps <= 0.0) {
+        fprintf(stderr, "ccBench features require a fixed-rate wired<Mbps> downlink, got %s\n", downlink);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
 
 int main(int argc, char **argv)
 {
@@ -102,6 +139,9 @@ int main(int argc, char **argv)
 
     DBGPRINT(0,0,"[MAIN] Training_session_idx=%d (rav_val: %s) in OSM_v2\n", training_session_idx, argv[29]);
 
+    if (!configure_ccbench())
+        return EXIT_FAILURE;
+
     start_server(flow_num, client_port);
 	DBGMARK(DBGSERVER,5,"DONE!\n");
     shmdt(shared_memory);
@@ -161,7 +201,7 @@ void start_server(int flow_num, int client_port)
         if (setsockopt(sock[i], SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse)) < 0)
             perror("setsockopt(SO_REUSEADDR) failed");
         //Bind socket on IP:Port
-        if(bind(sock[i],(struct sockaddr *)&server_addr[i],sizeof(struct sockaddr))<0)
+        if(::bind(sock[i],(struct sockaddr *)&server_addr[i],sizeof(struct sockaddr))<0)
         {
             DBGMARK(0,0,"bind error srv_ctr_ip: 000000: %s\n",strerror(errno));
             close(sock[i]);
@@ -277,6 +317,7 @@ void start_server(int flow_num, int client_port)
     DBGPRINT(0,0,"RL Module is Ready. Let's Start ...\n\n");    
     usleep(actor_id*10000+10000);
     //Now its time to start the server-client app and tune C2TCP socket.
+    ccbench_trace_start = ccbench::Clock::now();
     system(final_cmd);
         
     //Start listen
@@ -433,7 +474,9 @@ void* CntThread(void* information)
             return ((void* )0);
         } 
     }
-    char message[1000];
+    std::vector<char> message(shmem_size);
+    ccbench::FeatureHistory ccbench_history[FLOW_NUM];
+    unsigned ccbench_rows_logged = 0;
     char *num;
     char*alpha;
     char*save_ptr;
@@ -498,11 +541,49 @@ void* CntThread(void* information)
                         continue;
                     }
                     // Send message to RL-Module
-                    sprintf(message,"%d %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f",
-                            msg_id,delay,(double)orca_info.thr,(double)orca_info.cnt,(double)time_delta,
-                            (double)target,(double)orca_info.cwnd, pacing_rate,lost_rate,srtt_ms,snd_ssthresh,packets_out
-                            ,retrans_out,max_packets_out,(double)orca_info.mss,min_rtt_);
-                    memcpy(shared_memory,message,sizeof(message));
+                    const int prefix_length = snprintf(message.data(), message.size(),
+                        "%d %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f",
+                        msg_id, delay, (double)orca_info.thr, (double)orca_info.cnt, time_delta,
+                        (double)target, (double)orca_info.cwnd, pacing_rate, lost_rate, srtt_ms,
+                        snd_ssthresh, packets_out, retrans_out, max_packets_out, (double)orca_info.mss, min_rtt_);
+                    if (prefix_length < 0 || size_t(prefix_length) >= message.size()) {
+                        fprintf(stderr, "Orca telemetry exceeds the shared-memory buffer\n");
+                        send_traffic = false;
+                        break;
+                    }
+
+                    size_t length = prefix_length;
+                    if (ccbench_mode == CcBenchMode::append ||
+                        (ccbench_mode == CcBenchMode::log && ccbench_rows_logged < 5)) {
+                        ccbench::TcpSample sample;
+                        if (!ccbench::read_tcp_sample(sock_for_cnt[i], sample)) {
+                            perror("ccBench TCP_INFO read failed");
+                            send_traffic = false;
+                            break;
+                        }
+
+                        const auto features = ccbench_history[i].update(
+                            sample, ccbench::Clock::now(), ccbench_trace_start, ccbench_bandwidth_mbps);
+                        for (double feature : features) {
+                            const size_t remaining = message.size() - length;
+                            const int written = snprintf(message.data() + length, remaining, " %.9g", feature);
+                            if (written < 0 || size_t(written) >= remaining) {
+                                fprintf(stderr, "ccBench telemetry exceeds the shared-memory buffer\n");
+                                send_traffic = false;
+                                break;
+                            }
+                            length += written;
+                        }
+                        if (!send_traffic)
+                            break;
+                        if (ccbench_mode == CcBenchMode::log) {
+                            fprintf(stderr, "[ccBench] %s\n", message.data());
+                            ++ccbench_rows_logged;
+                            message[prefix_length] = '\0';
+                            length = prefix_length;
+                        }
+                    }
+                    memcpy(shared_memory, message.data(), length + 1);
                     if ((duration_steps!=0))
                     {
                         step_it++;
@@ -511,7 +592,7 @@ void* CntThread(void* information)
                     }
                     
                     msg_id=(msg_id+1)%1000;
-                    DBGPRINT(DBGSERVER,1,"%s\n",message);
+                    DBGPRINT(DBGSERVER,1,"%s\n",message.data());
                     got_no_zero=1;
                     tcp_info_pre=orca_info;
                     t0=timestamp();
