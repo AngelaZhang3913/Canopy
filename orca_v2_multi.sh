@@ -23,6 +23,14 @@ if [ $# -eq 17 ] || [ $# -eq 18 ]; then
     reward_mode=${15}
     seed=${16}
     cloudlab_username=${17}
+    ccbench_actor_env=""
+    if [ "${C3_CCBENCH_FEATURES:-}" = append ]; then
+        if [ "$reward_mode" != raw ] || [ "$first_time" -eq 4 ]; then
+            echo "ccBench append mode requires raw distributed training." >&2
+            exit 1
+        fi
+        ccbench_actor_env="C3_CCBENCH_FEATURES=append"
+    fi
     if [ "$constraints_id" -eq 11 ]; then bdp_multiplier=5
     elif [ "$constraints_id" -eq 12 ]; then bdp_multiplier=0.5
     else bdp_multiplier=2
@@ -186,7 +194,7 @@ if [ $# -eq 17 ] || [ $# -eq 18 ]; then
                    fi
 
                    mahimahi_port=$((port_base+act_id))
-                   this_actor_pid=`ssh -o StrictHostKeyChecking=no $cloudlab_username@$actor_ip_addr "nohup ./ConstrainedOrca/actor_v2.sh ${mahimahi_port} $epoch ${first_time} $scheme_ $dir $act_id $downl $upl $del 0 $qs $max_steps ${model_name} ${constraints_id} ${threshold} ${max_actor_epochs} ${x1} ${x2} ${lambda_} ${original_model} ${snt_model_wo_ibp} ${k_symbolic_components} ${k} 0 $trace_name $reward_mode $seed $training_session_idx >> ~/actor_logs/actor_${act_id} 2>&1 & echo \\$!"`
+                   this_actor_pid=`ssh -o StrictHostKeyChecking=no $cloudlab_username@$actor_ip_addr "$ccbench_actor_env nohup ./ConstrainedOrca/actor_v2.sh ${mahimahi_port} $epoch ${first_time} $scheme_ $dir $act_id $downl $upl $del 0 $qs $max_steps ${model_name} ${constraints_id} ${threshold} ${max_actor_epochs} ${x1} ${x2} ${lambda_} ${original_model} ${snt_model_wo_ibp} ${k_symbolic_components} ${k} 0 $trace_name $reward_mode $seed $training_session_idx >> ~/actor_logs/actor_${act_id} 2>&1 & echo \\$!"`
 
                    if [ -z "$this_actor_pid" ]; then
                         echo "this_actor_pid was not set in this iteration. Fatal error"

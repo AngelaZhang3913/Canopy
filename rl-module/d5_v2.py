@@ -40,10 +40,17 @@ import sysv_ipc
 import signal
 import pickle
 from utils_v2 import logger, Params
-from envwrapper_v2 import Env_Wrapper, TCP_Env_Wrapper, GYM_Env_Wrapper
+from envwrapper_v2 import (
+    CCBENCH_STATE_DIM,
+    ORCA_TELEMETRY_DIM,
+    Env_Wrapper,
+    TCP_Env_Wrapper,
+    GYM_Env_Wrapper,
+)
 from constrained_reward import (
     convert_reward_mode,
     get_raw_and_constraint_reward,
+    NO_CONSTRAINED,
     SAFETY_CONSTRAINTS_ID,
     ROBUSTNESS_CONSTRAINTS_ID,
     LOSS_CONSTRAINTS_ID,
@@ -114,6 +121,7 @@ def evaluate_TCP(
     training_session_idx=-1,
     start_time=None,
     only_tcp=False,
+    pending_action=None,
 ):
     # Evaluate the TCP performance.
     """
@@ -136,17 +144,19 @@ def evaluate_TCP(
 
     eval_times = 1
     eval_length = params.dict["max_eps_steps"]
+    use_constraints = not only_tcp and reward_mode != NO_CONSTRAINED
 
     # Create the s1_delta (only add the symbolic part to the last state[-2] (inverseRTT)) based on the threshold
     # When inverseRTT is small
     # Split the state into two parts: inverseRTT \in [0.0, threshold] and inverseRTT \in [threshold, 1.0].
     # This is for one step's state.
-    initial_s1_symbolic = initialize_symbolic_spec(
-        symbolic_mode,
-        threshold,
-        k_symbolic_components,
-        constraints_id,
-    )
+    if use_constraints:
+        initial_s1_symbolic = initialize_symbolic_spec(
+            symbolic_mode,
+            threshold,
+            k_symbolic_components,
+            constraints_id,
+        )
 
     for _ in range(eval_times):
 
@@ -160,36 +170,37 @@ def evaluate_TCP(
             info = env.reset()
             s0 = info["state"]
 
-        if only_tcp:
+        if pending_action is not None:
+            a = pending_action
+        elif only_tcp:
             a = 0
             evaluation_state_log_f = None
         else:
-            if params.dict["recurrent"]:
-                a, a_before_noise = agent.get_concrete_action(s0_rec_buffer, False)
-                a_symbolic, union_a1_symbolic = get_symbolic_actions(
+            a, a_before_noise = agent.get_concrete_action(
+                s0_rec_buffer if params.dict["recurrent"] else s0, False
+            )
+            if use_constraints:
+                if not params.dict["recurrent"]:
+                    raise ValueError("Non-recurrent mode is not supported for symbolic actions yet.")
+                get_symbolic_actions(
                     s0_rec_buffer_symbolic,
                     agent,
                     constraints_id,
                 )
-            else:
-                a, a_before_noise = agent.get_concrete_action(s0, False)
-                raise ValueError(
-                    "Non-recurrent mode is not supported for symbolic actions yet."
-                )
-            a = a[0][0]
+            a = a[0][0] if use_constraints else np.asarray(a).item()
         past_states = []
         past_actions = []
         past_tcp_cwnds = []
         # for symbolic transitions
         past_cwnds = []
 
-        if constraints_id == PERF_ROBUSTNESS_CONSTRAINTS_ID:
+        if use_constraints and constraints_id == PERF_ROBUSTNESS_CONSTRAINTS_ID:
             # Perf + robustness
             union_a_symbolic = {
                 'perf': SymbolicComponent_bound(constraints_id=SAFETY_CONSTRAINTS_ID),
                 'robustness': SymbolicComponent_bound(constraints_id=ROBUSTNESS_CONSTRAINTS_ID),
             }
-        else:
+        elif use_constraints:
             union_a_symbolic = SymbolicComponent_bound(
                 constraints_id,
                 None,
@@ -201,7 +212,8 @@ def evaluate_TCP(
             )
         a_symbolic = None
 
-        env.write_action(a)
+        if pending_action is None:
+            env.write_action(a)
 
         while True:
             eval_step_counter += 1
@@ -216,7 +228,7 @@ def evaluate_TCP(
             # s, a, s'
             # concrete reward is over (s, a, s')
             # symbolic/heuristic rewards are over (s, a); if s, s_t-1, ...: a xxx.
-            if only_tcp:
+            if not use_constraints:
                 raw_reward = r
                 symbolic_constraint_reward = 0.0
                 empirical_constraint_reward = 0.0
@@ -260,7 +272,7 @@ def evaluate_TCP(
                 evaluation_state_log_f.write(
                     f"Time: {time.time()}; Epoch: {epoch}; state: {s1.tolist()}; action: {a}; cwnd_tcp: {cwnd_tcp};"
                 )
-                if constraints_id in {
+                if use_constraints and constraints_id in {
                         SAFETY_CONSTRAINTS_ID,
                         LOSS_CONSTRAINTS_ID,
                         LOSS_CONSTRAINTS_LIVENESS_ID,
@@ -274,16 +286,18 @@ def evaluate_TCP(
                     evaluation_state_log_f.write(
                         f" large_inverseRTT_cwnd: [{detailed_symbolic_cwnd_info['large_inverseRTT_delta_cwnd_lower']}, {detailed_symbolic_cwnd_info['large_inverseRTT_delta_cwnd_upper']}];"
                     )
-                if constraints_id in {
+                if use_constraints and constraints_id in {
                         ROBUSTNESS_CONSTRAINTS_ID,
                         PERF_ROBUSTNESS_CONSTRAINTS_ID,
                     }:
                     evaluation_state_log_f.write(
                         f" cwnd: [{detailed_symbolic_cwnd_info['l']}, {detailed_symbolic_cwnd_info['u']}];"
                     )
-                evaluation_state_log_f.write(
-                    f" latency_signal: {heuristic_constraints_info['latency_signal']}, delta_cwnd: {heuristic_constraints_info['delta_cwnd']}\n"
-                )
+                if use_constraints:
+                    evaluation_state_log_f.write(
+                        f" latency_signal: {heuristic_constraints_info['latency_signal']}, delta_cwnd: {heuristic_constraints_info['delta_cwnd']}"
+                    )
+                evaluation_state_log_f.write("\n")
                 evaluation_state_log_f.flush()
 
 
@@ -298,7 +312,7 @@ def evaluate_TCP(
                 s1_rec_buffer = np.concatenate(
                     (s0_rec_buffer[params.dict["state_dim"] :], s1)
                 )
-                if not only_tcp:
+                if use_constraints:
                     # if k > 1 and len(past_states) >= 10 + k:
                     #     # TODO: Below are for multi-step symbolic transitions.
                     #     raise ValueError(
@@ -317,8 +331,13 @@ def evaluate_TCP(
                         s1_rec_buffer_symbolic, agent, constraints_id
                     )
                     a1 = a1[0][0]
-                else:
+                elif only_tcp:
                     a1 = 0
+                else:
+                    a1, _ = agent.get_concrete_action(
+                        s1_rec_buffer if params.dict["recurrent"] else s1, False
+                    )
+                    a1 = np.asarray(a1).item()
                 env.write_action(a1)
             else:
                 print("Invalid state received...\n")
@@ -330,29 +349,22 @@ def evaluate_TCP(
             past_tcp_cwnds.append(cwnd_tcp)
             past_cwnds.append(cwnd)
 
-            if (
-                len(past_states) > k + 10
-            ):  # TODO: Don't bother too long history for now.
+            if use_constraints and len(past_states) > k + 10:
                 past_states.pop(0)
                 past_actions.pop(0)
                 past_tcp_cwnds.pop(0)
                 past_cwnds.pop(0)
 
-            if not only_tcp:
+            if use_constraints:
                 a_symbolic = a1_symbolic
                 union_a_symbolic = union_a1_symbolic
-
-                if not only_tcp:
-                    if params.dict["recurrent"]:
-                        s0_rec_buffer = s1_rec_buffer
-                        s0_rec_buffer_symbolic = s1_rec_buffer_symbolic
-                else:
-                    if params.dict["recurrent"]:
-                        s0_rec_buffer = s1_rec_buffer
+                s0_rec_buffer_symbolic = s1_rec_buffer_symbolic
+            if params.dict["recurrent"]:
+                s0_rec_buffer = s1_rec_buffer
             s0 = s1
             a = a1
 
-            if step_counter == eval_length or terminal:
+            if step_counter >= eval_length or terminal:
                 score_list_raw_reward.append(ep_raw_reward)
                 score_list_empirical_constraint_reward.append(
                     ep_empirical_constraint_reward
@@ -395,7 +407,7 @@ def evaluate_TCP(
     
     training_log_f.flush()
 
-    return eval_step_counter
+    return eval_step_counter, s0, s0_rec_buffer, a
 
 
 class learner_killer:
@@ -545,9 +557,11 @@ def main():
     )
 
     max_actor_epochs = config.max_actor_epochs
-    use_original_model = config.original_model == 1
-    use_snt_model_wo_ibp = config.snt_model_wo_ibp == 1
     reward_mode = convert_reward_mode(config.reward_mode)
+    raw_reward_only = reward_mode == NO_CONSTRAINED
+    use_constraints = not only_tcp and not raw_reward_only
+    use_original_model = raw_reward_only or config.original_model == 1
+    use_snt_model_wo_ibp = not raw_reward_only and config.snt_model_wo_ibp == 1
     seed = config.seed
 
     # TODO: Support more symbolic_modes.
@@ -564,6 +578,15 @@ def main():
 
     # parameters from file
     params = Params(os.path.join(config.base_path, "params.json"))
+    if os.environ.get("C3_CCBENCH_FEATURES") == "append":
+        if not raw_reward_only or only_tcp or not params.dict["use_TCP"]:
+            parser.error("ccBench append mode requires TCP observations and --reward_mode=raw with the Orca actor enabled")
+        params.dict.update(
+            input_dim=ORCA_TELEMETRY_DIM + CCBENCH_STATE_DIM,
+            state_dim=CCBENCH_STATE_DIM,
+            use_normalizer=False,
+        )
+        config.model_name += "-ccbench68"
     print(f"params.dict['num_actors']: {params.dict['num_actors']}")
 
     if params.dict["single_actor_eval"]:
@@ -904,29 +927,13 @@ def main():
             )
             start_time = time.time()
             # Initialize the symbolic components.
-            if only_tcp is False:
+            if use_constraints:
                 initial_s1_symbolic = initialize_symbolic_spec(
                     symbolic_mode,
                     threshold=config.threshold,
                     k_symbolic_components=k_symbolic_components,
                     constraints_id=constraints_id,
                 )
-                if constraints_id == PERF_ROBUSTNESS_CONSTRAINTS_ID:
-                    # Perf + robustness
-                    union_a_symbolic = {
-                        'perf': SymbolicComponent_bound(constraints_id=SAFETY_CONSTRAINTS_ID),
-                        'robustness': SymbolicComponent_bound(constraints_id=ROBUSTNESS_CONSTRAINTS_ID),
-                    }
-                else:
-                    union_a_symbolic = SymbolicComponent_bound(
-                        constraints_id,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
             step_counter = np.int64(0)
             eval_step_counter = np.int64(0)
             info = env.reset()
@@ -934,27 +941,23 @@ def main():
             s0_rec_buffer = np.zeros([s_dim])
             s1_rec_buffer = np.zeros([s_dim])
             s0_rec_buffer[-1 * params.dict["state_dim"] :] = s0
-            if only_tcp is False:
-                # Initialize the s0_rec_buffer
+            s0_rec_buffer_symbolic = None
+            if use_constraints:
                 s0_rec_buffer_symbolic = update_symbolic_s_single_step(
                     s0_rec_buffer,
                     initial_s1_symbolic,
                     constraints_id,
                 )
 
-                if params.dict["recurrent"]:
-                    a, a_before_noise = agent.get_concrete_action(
-                        s0_rec_buffer, not config.eval
-                    )
-                    a_symbolic, union_a1_symbolic = get_symbolic_actions(
-                        s0_rec_buffer_symbolic, agent, constraints_id
-                    )
-                else:
-                    a, a_before_noise = agent.get_concrete_action(s0, not config.eval)
-                a = a[0][0]
-            else:
-                # only_tcp
+            if only_tcp:
                 a = 0  # cwnd = 2**alpha * cwnd_tcp, setting alpha to be zero => cwnd = cwnd_tcp
+            else:
+                a, a_before_noise = agent.get_concrete_action(
+                    s0_rec_buffer if params.dict["recurrent"] else s0, not config.eval
+                )
+                if use_constraints and params.dict["recurrent"]:
+                    get_symbolic_actions(s0_rec_buffer_symbolic, agent, constraints_id)
+                a = a[0][0] if use_constraints else np.asarray(a).item()
 
             env.write_action(a)
             past_states = []
@@ -963,13 +966,13 @@ def main():
             # for symbolic transitions
             past_cwnds = []
 
-            if constraints_id == PERF_ROBUSTNESS_CONSTRAINTS_ID:
+            if use_constraints and constraints_id == PERF_ROBUSTNESS_CONSTRAINTS_ID:
                 # Perf + robustness
                 union_a_symbolic = {
                     'perf': SymbolicComponent_bound(constraints_id=SAFETY_CONSTRAINTS_ID),
                     'robustness': SymbolicComponent_bound(constraints_id=ROBUSTNESS_CONSTRAINTS_ID),
                 }
-            else:
+            elif use_constraints:
                 union_a_symbolic = SymbolicComponent_bound(
                     constraints_id,
                     None,
@@ -992,7 +995,7 @@ def main():
                 cwnd_tcp = info["cwnd_tcp"]
                 cwnd = get_forced_cwnd_from_alpha_and_tcp_cwnd(a, cwnd_tcp)
 
-                if only_tcp is False:
+                if use_constraints:
                     (
                         raw_reward,
                         empirical_constraint_reward,
@@ -1028,7 +1031,7 @@ def main():
                     s1_rec_buffer = np.concatenate(
                         (s0_rec_buffer[params.dict["state_dim"] :], s1)
                     )
-                    if not only_tcp:
+                    if use_constraints:
                         # if (k > 1) and len(past_states) >= 10 + k:
                         #     # TODO: Multi-step symbolic transition
                         #     raise ValueError(
@@ -1055,9 +1058,13 @@ def main():
                             )
 
                         a1 = a1[0][0]
-                    else:
-                        # only_tcp
+                    elif only_tcp:
                         a1 = 0
+                    else:
+                        a1, a1_before_noise = agent.get_concrete_action(
+                            s1_rec_buffer if params.dict["recurrent"] else s1, not config.eval
+                        )
+                        a1 = np.asarray(a1).item()
                     env.write_action(a1)
                 else:
                     print("TaskID:" + str(config.task) + "Invalid state received...\n")
@@ -1086,17 +1093,14 @@ def main():
                 # Another option: move to v0
                 # assigned_action = a
                 if not only_tcp:
-                    if agent.use_original or agent.use_snt_model_wo_ibp:
-                        assigned_action = a
-                    else:
-                        assigned_action = np.array([a])
+                    assigned_action = np.asarray(a, dtype=np.float32).reshape(a_dim)
                     if params.dict["recurrent"]:
                         fd = {
                             a_s0: s0_rec_buffer,
                             a_action: assigned_action,
                             a_reward: np.array([overall_reward]),
                             a_s1: s1_rec_buffer,
-                            a_terminal: np.array([terminal], np.float),
+                            a_terminal: np.array([terminal], dtype=np.float32),
                         }
                     else:
                         fd = {
@@ -1104,14 +1108,15 @@ def main():
                             a_action: assigned_action,
                             a_reward: np.array([overall_reward]),
                             a_s1: s1,
-                            a_terminal: np.array([terminal], np.float),
+                            a_terminal: np.array([terminal], dtype=np.float32),
                         }
 
                     if not config.eval:
                         mon_sess.run(actor_op, feed_dict=fd)
 
-                    a_symbolic = a1_symbolic
-                    union_a_symbolic = union_a1_symbolic
+                    if use_constraints:
+                        a_symbolic = a1_symbolic
+                        union_a_symbolic = union_a1_symbolic
                     a_before_noise = a1_before_noise
                 else:
                     a_before_noise = a1
@@ -1124,16 +1129,17 @@ def main():
                         s0_rec_buffer = s1_rec_buffer
                         s0_rec_buffer_symbolic = None
                 else:
+                    if use_constraints:
+                        s0_rec_buffer_symbolic = s1_rec_buffer_symbolic
                     if params.dict["recurrent"]:
                         s0_rec_buffer = s1_rec_buffer
-                        s0_rec_buffer_symbolic = s1_rec_buffer_symbolic
 
                     if not params.dict["use_TCP"] and (terminal):
                         if agent.actor_noise != None:
                             agent.actor_noise.reset()
 
                     if epoch % params.dict["eval_frequency"] == 0 or (epoch < 1000 and epoch % 50 == 0):
-                        eval_step_counter = evaluate_TCP(
+                        eval_step_counter, eval_state, eval_history, eval_action = evaluate_TCP(
                             env,
                             agent,
                             epoch,
@@ -1158,8 +1164,11 @@ def main():
                             eval=config.eval,
                             training_session_idx=config.training_session_idx,
                             start_time=start_time,
-                            only_tcp=only_tcp
+                            only_tcp=only_tcp,
+                            pending_action=a if raw_reward_only else None,
                         )
+                        if raw_reward_only:
+                            s0, s0_rec_buffer, a = eval_state, eval_history, eval_action
 
                         
         if evaluation_state_log_f:

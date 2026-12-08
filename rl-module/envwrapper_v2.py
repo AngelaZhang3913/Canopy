@@ -33,6 +33,10 @@ from time import sleep
 import time
 
 
+ORCA_TELEMETRY_DIM = 15
+CCBENCH_STATE_DIM = 68
+
+
 class Env_Wrapper(object):
     def __init__(self, name):
 
@@ -193,8 +197,10 @@ class TCP_Env_Wrapper(object):
         print("Hello")
 
     def get_state(self, evaluation=False):
-        succeed = False
+        expected_input_dim = self.params.dict["input_dim"]
+        use_ccbench = expected_input_dim == ORCA_TELEMETRY_DIM + CCBENCH_STATE_DIM
         error_cnt = 0
+        invalid_ccbench_reads = 0
         while 1:
             # Read value from shared memory
             try:
@@ -210,27 +216,25 @@ class TCP_Env_Wrapper(object):
             i = memory_value.find("\0")
 
             if i != -1:
-
-                memory_value = memory_value[:i]
-                readstate = np.fromstring(memory_value, dtype=float, sep=" ")
                 try:
+                    readstate = np.fromstring(memory_value[:i], dtype=float, sep=" ")
+                except ValueError:
+                    readstate = np.empty(0)
+                if readstate.size and readstate[0] != self.prev_rid:
                     rid = readstate[0]
-                except:
-                    rid = self.prev_rid
-                    sleep(0.01)
-                    continue
-                try:
                     s0 = readstate[1:]
-                except:
-                    print("s0 waring")
-                    sleep(0.01)
-                    continue
-
-                if rid != self.prev_rid:
-                    succeed = True
-                    break
-                else:
-                    wwwwww = ""
+                    if not use_ccbench or (
+                        len(s0) == expected_input_dim and np.isfinite(readstate).all()
+                    ):
+                        break
+                    # A read can race with the sender's shared-memory write.
+                    invalid_ccbench_reads += 1
+                    if invalid_ccbench_reads >= 10:
+                        raise ValueError(
+                            f"Invalid ccBench telemetry: expected {expected_input_dim} finite values "
+                            f"after the message ID, got {len(s0)}. "
+                            "Check that the actor's v2 server is built with ccBench support and uses append mode."
+                        )
 
             error_cnt = error_cnt + 1
             if error_cnt > 24000:
@@ -244,14 +248,14 @@ class TCP_Env_Wrapper(object):
 
             sleep(0.01)
 
-        error_cnt = 0
-        if succeed == False:
-            raise ValueError("read Nothing new from shrmem for a long time")
+        ccbench_state = None
+        if use_ccbench:
+            ccbench_state = s0[ORCA_TELEMETRY_DIM:].astype(np.float32)
+            s0 = s0[:ORCA_TELEMETRY_DIM]
+
         reward = 0
         state = np.zeros(1)
-        w = s0
-        # TODO: why would this fall into the second branch?
-        if len(s0) == (self.params.dict["input_dim"]):
+        if ccbench_state is not None or len(s0) == expected_input_dim:
             d = s0[0]
             thr = s0[1]
             samples = s0[2]
@@ -330,23 +334,27 @@ class TCP_Env_Wrapper(object):
             else:
                 delay_metric = 1
 
-            reward = (thr_n_min - 5 * loss_rate_n_min) / self.max_bw * delay_metric
-
             if self.max_bw != 0:
-                state[0] = thr_n_min / self.max_bw
-                tmp = pacing_rate_n_min / self.max_bw
-                if tmp > 10:
-                    tmp = 10
-                state = np.append(state, [tmp])
-                state = np.append(state, [5 * loss_rate_n_min / self.max_bw])
+                reward = (thr_n_min - 5 * loss_rate_n_min) / self.max_bw * delay_metric
+
+            if ccbench_state is not None:
+                state = ccbench_state
             else:
-                state[0] = 0
-                state = np.append(state, [0])
-                state = np.append(state, [0])
-            state = np.append(state, [samples / cwnd])
-            state = np.append(state, [delta_t_n])
-            state = np.append(state, [min_rtt_min / srtt_ms_min])
-            state = np.append(state, [delay_metric])
+                if self.max_bw != 0:
+                    state[0] = thr_n_min / self.max_bw
+                    tmp = pacing_rate_n_min / self.max_bw
+                    if tmp > 10:
+                        tmp = 10
+                    state = np.append(state, [tmp])
+                    state = np.append(state, [5 * loss_rate_n_min / self.max_bw])
+                else:
+                    state[0] = 0
+                    state = np.append(state, [0])
+                    state = np.append(state, [0])
+                state = np.append(state, [samples / cwnd])
+                state = np.append(state, [delta_t_n])
+                state = np.append(state, [min_rtt_min / srtt_ms_min])
+                state = np.append(state, [delay_metric])
 
             if self.rohit_randomness_exp:
                 if self.noise_method == "gaussian":
