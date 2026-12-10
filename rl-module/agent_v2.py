@@ -202,11 +202,13 @@ class Agent:
         LOSS_TYPE="HUBERT",
         use_original=True,
         use_snt_model_wo_ibp=False,
+        guard_updates=False,
     ):
         # print("--------Agent v2--------")
         ####### For debug #######
         self.use_original = use_original
         self.use_snt_model_wo_ibp = use_snt_model_wo_ibp
+        self.guard_updates = guard_updates
         # use_original: Use the original actor model for concrete action and symbolic action.
         # use_snt_model_wo_ibp: Use the snt actor model for concrete action and symbolic action, but without the IBP wrapper.
         # ~use_original and ~use_snt_model_wo_ibp: Use the snt actor model with the IBP wrapper for symbolic action, and set the delta to 0.0 for concrete action.
@@ -467,6 +469,24 @@ class Agent:
         else:
             self.critic_train_op = self.build_critic_train_op()
 
+    def _minimize(self, optimizer, loss, variables):
+        if not self.guard_updates:
+            return optimizer.minimize(loss, var_list=variables, global_step=self.global_step)
+
+        gradients = [
+            (tf.check_numerics(gradient, "Non-finite gradient for " + variable.op.name), variable)
+            for gradient, variable in optimizer.compute_gradients(loss, var_list=variables)
+            if gradient is not None
+        ]
+        checked_loss = tf.check_numerics(loss, "Non-finite loss: " + loss.op.name)
+        # Validate every gradient before allowing any variable in this update to change.
+        with tf.control_dependencies([checked_loss] + [gradient for gradient, _ in gradients]):
+            bounded = [
+                (tf.clip_by_value(gradient, -10.0, 10.0), variable)
+                for gradient, variable in gradients
+            ]
+        return optimizer.apply_gradients(bounded, global_step=self.global_step)
+
     def build_critic_train_op_huber(self):
         def f1(y, pred, weights=1.0):
             error = tf.square(y - pred)
@@ -495,18 +515,10 @@ class Agent:
 
             critic_op = []
             critic_op.append(
-                self.critic_optimizer.minimize(
-                    self.c_loss,
-                    var_list=self.critic.train_var(),
-                    global_step=self.global_step,
-                )
+                self._minimize(self.critic_optimizer, self.c_loss, self.critic.train_var())
             )
             critic_op.append(
-                self.critic_optimizer.minimize(
-                    self.c_loss2,
-                    var_list=self.critic2.train_var(),
-                    global_step=self.global_step,
-                )
+                self._minimize(self.critic_optimizer, self.c_loss2, self.critic2.train_var())
             )
             return critic_op
         else:
@@ -518,11 +530,7 @@ class Agent:
                 self.critic_loss = loss_function[self.LOSS_TYPE](
                     self.y, self.critic_out
                 )
-            loss_op = self.critic_optimizer.minimize(
-                self.critic_loss,
-                var_list=self.critic.train_var(),
-                global_step=self.global_step,
-            )
+            loss_op = self._minimize(self.critic_optimizer, self.critic_loss, self.critic.train_var())
             return loss_op
 
     def create_tf_summary(self):
@@ -559,18 +567,10 @@ class Agent:
         self.c_loss = tf.reduce_mean(tf.square(q_min_target - self.critic_out))
         self.c_loss2 = tf.reduce_mean(tf.square(q_min_target - self.critic_out2))
         critic_op.append(
-            self.critic_optimizer.minimize(
-                self.c_loss,
-                var_list=self.critic.train_var(),
-                global_step=self.global_step,
-            )
+            self._minimize(self.critic_optimizer, self.c_loss, self.critic.train_var())
         )
         critic_op.append(
-            self.critic_optimizer.minimize(
-                self.c_loss2,
-                var_list=self.critic2.train_var(),
-                global_step=self.global_step,
-            )
+            self._minimize(self.critic_optimizer, self.c_loss2, self.critic2.train_var())
         )
         tf.summary.scalar("Loss/critic_loss:", self.c_loss)
         tf.summary.scalar("Loss/critic_loss_2:", self.c_loss2)
@@ -578,18 +578,8 @@ class Agent:
 
     def build_actor_train_op(self):
         self.a_loss = -tf.reduce_mean(self.critic_actor_out)
-        if self.use_original:
-            return self.actor_optimizer.minimize(
-                self.a_loss,
-                var_list=self.original_actor.train_var(),
-                global_step=self.global_step,
-            )
-        else:
-            return self.actor_optimizer.minimize(
-                self.a_loss,
-                var_list=self.symbolic_actor.train_var(),
-                global_step=self.global_step,
-            )
+        actor = self.original_actor if self.use_original else self.symbolic_actor
+        return self._minimize(self.actor_optimizer, self.a_loss, actor.train_var())
 
     def target_init(self, target, vars):
         return [tf.assign(target[i], vars[i]) for i in range(len(vars))]

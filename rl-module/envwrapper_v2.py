@@ -252,7 +252,11 @@ class TCP_Env_Wrapper(object):
 
         ccbench_state = None
         if use_ccbench:
-            ccbench_state = s0[ORCA_TELEMETRY_DIM:].astype(np.float32)
+            ccbench_state = s0[ORCA_TELEMETRY_DIM:]
+            if self.params.dict.get("scale_ccbench_observations", False):
+                # Preserve sign and order while compressing large counters and rates.
+                ccbench_state = np.arcsinh(ccbench_state)
+            ccbench_state = ccbench_state.astype(np.float32)
             s0 = s0[:ORCA_TELEMETRY_DIM]
 
         reward = 0
