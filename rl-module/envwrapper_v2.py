@@ -217,12 +217,13 @@ class TCP_Env_Wrapper(object):
 
             i = memory_value.find("\0")
 
-            if i != -1:
+            if i > 0:
                 try:
-                    readstate = np.fromstring(memory_value[:i], dtype=float, sep=" ")
+                    readstate = np.fromstring(memory_value[:i].strip(), dtype=float, sep=" ")
                 except ValueError:
                     readstate = np.empty(0)
-                if readstate.size and readstate[0] != self.prev_rid:
+                # Empty shared memory or an ID alone is not a published observation.
+                if readstate.size > 1 and readstate[0] != self.prev_rid:
                     rid = readstate[0]
                     s0 = readstate[1:]
                     if not use_ccbench or (

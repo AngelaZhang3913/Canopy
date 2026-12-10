@@ -43,27 +43,7 @@ then
     epoch=20
     act_port=$port_base
 
-    # If you are here: You are going to perform an evaluation over an emulated link
-
-    echo "./learner_v2.sh  $dir"
-    ./learner_v2.sh  $dir \
-        ${first_time} \
-        ${model_name} \
-        ${constraints_id} \
-        ${threshold} \
-        ${max_actor_epochs} \
-        ${x1} \
-        ${x2} \
-        ${lambda_} \
-        ${original_model} \
-        ${snt_model_wo_ibp} \
-        ${k_symbolic_components} \
-        ${k} \
-        ${only_tcp} \
-        ${trace_name} \
-        ${reward_mode} \
-        ${seed} &
-    #Bring up the actors:
+    # The single eval actor loads the checkpoint and uses its own server's shared memory.
     act_id=0
     downl="$trace_name"
     echo "downl=$downl"
