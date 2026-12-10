@@ -72,8 +72,11 @@ mkdir -p $results_dir
 eval_k_steps=1
 eval_k_symbolic_components=25
 reward_mode="raw-sym"
+if [[ "${C3_CCBENCH_FEATURES:-}" == append ]]; then
+    reward_mode="raw"
+fi
 
-# Running only for 1 epochs for quick evaluation, followed by 1500 epochs for symbolic reward calculation.
+# Run one actor step before the longer evaluation rollout.
 max_eval_actor_epochs=1
 
 # Use seed 0 for eval.
