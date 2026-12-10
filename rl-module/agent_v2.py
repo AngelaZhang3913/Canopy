@@ -620,6 +620,17 @@ class Agent:
             # Use the original Actor model for concrete action.
             fd = {self.s0: create_input_op_shape(s, self.s0), self.is_training: False}
             action = self.sess.run([self.original_actor_out], feed_dict=fd)
+            if not np.isfinite(action).all():
+                invalid = np.flatnonzero(~np.isfinite(s))
+                if invalid.size:
+                    raise FloatingPointError(
+                        f"Orca received non-finite policy inputs at indices {invalid[:10].tolist()}"
+                    )
+                raise FloatingPointError(
+                    f"Orca produced a non-finite action with {np.size(s)} finite inputs "
+                    f"(maximum absolute input {np.max(np.abs(s)):.6g}). "
+                    "Inspect the learner's losses and checkpoint weights."
+                )
             action_before_noise = action
             if use_noise:
                 noise = self.actor_noise(action[0])

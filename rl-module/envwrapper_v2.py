@@ -191,6 +191,8 @@ class TCP_Env_Wrapper(object):
         # start signal
         self.shrmem_w.write(str(99999) + " " + str(99999) + "\0")
         info, delay_, rew0, error_code = self.get_state()
+        if not error_code:
+            raise ValueError("The first TCP observation was invalid. Check the actor's telemetry log.")
         return info
 
     def test(self):
@@ -255,7 +257,9 @@ class TCP_Env_Wrapper(object):
 
         reward = 0
         state = np.zeros(1)
-        if ccbench_state is not None or len(s0) == expected_input_dim:
+        if ccbench_state is not None or (
+            len(s0) == expected_input_dim and np.isfinite(s0).all()
+        ):
             d = s0[0]
             thr = s0[1]
             samples = s0[2]
@@ -351,9 +355,9 @@ class TCP_Env_Wrapper(object):
                     state[0] = 0
                     state = np.append(state, [0])
                     state = np.append(state, [0])
-                state = np.append(state, [samples / cwnd])
+                state = np.append(state, [samples / cwnd if cwnd > 0 else 0.0])
                 state = np.append(state, [delta_t_n])
-                state = np.append(state, [min_rtt_min / srtt_ms_min])
+                state = np.append(state, [min_rtt_min / srtt_ms_min if srtt_ms_min > 0 else 0.0])
                 state = np.append(state, [delay_metric])
 
             if self.rohit_randomness_exp:
@@ -362,27 +366,21 @@ class TCP_Env_Wrapper(object):
                 else:
                     state[self.noise_idx] *= (1 + np.random.uniform(-1 * self.noise_std, self.noise_std))
 
-            self.prev_rid = rid
-            return (
-                {
-                    "state": state,
-                    "cwnd_tcp": cwnd,
-                },
-                d,
-                reward,
-                True,
-            )
-        else:
-            print("[ROHIT] ERROR BYPASSED - HACKY___FALLBACK_CWND_IN_CASE_OF_ERROR")
-            return (
-                {
-                    "state": state,
-                    "cwnd_tcp": self.HACKY___FALLBACK_CWND_IN_CASE_OF_ERROR,
-                },
-                0.0,
-                reward,
-                False,
-            )
+            if np.isfinite(state).all() and np.isfinite(reward):
+                self.prev_rid = rid
+                return {"state": state, "cwnd_tcp": cwnd}, d, reward, True
+
+        self.prev_rid = rid
+        logger.warning("Discarding TCP observation %s with invalid telemetry, state, or reward", rid)
+        return (
+            {
+                "state": np.zeros(self.params.dict["state_dim"]),
+                "cwnd_tcp": self.HACKY___FALLBACK_CWND_IN_CASE_OF_ERROR,
+            },
+            0.0,
+            0.0,
+            False,
+        )
 
     def map_action(self, action):
         out = math.pow(4, action)
