@@ -25,7 +25,6 @@
   SOFTWARE.
 */
 
-#include <cmath>
 #include <cstdlib>
 #include <vector>
 #include <sys/select.h>
@@ -41,7 +40,6 @@ namespace {
 
 enum class CcBenchMode { disabled, log, append };
 CcBenchMode ccbench_mode = CcBenchMode::disabled;
-double ccbench_bandwidth_mbps = 0.0;
 ccbench::Clock::time_point ccbench_trace_start;
 
 bool configure_ccbench()
@@ -58,14 +56,6 @@ bool configure_ccbench()
         return false;
     }
 
-    // Extract the bandwidth mbps: the fixed-rate training launcher names its traces wired<Mbps>.
-    const char *rate = strncmp(downlink, "wired", 5) == 0 ? downlink + 5 : "";
-    if (*rate != '\0' && rate[strspn(rate, "0123456789")] == '\0')
-        ccbench_bandwidth_mbps = strtod(rate, nullptr);
-    if (!std::isfinite(ccbench_bandwidth_mbps) || ccbench_bandwidth_mbps <= 0.0) {
-        fprintf(stderr, "ccBench features require a fixed-rate wired<Mbps> downlink, got %s\n", downlink);
-        return false;
-    }
     return true;
 }
 
@@ -563,7 +553,7 @@ void* CntThread(void* information)
                         }
 
                         const auto features = ccbench_history[i].update(
-                            sample, ccbench::Clock::now(), ccbench_trace_start, ccbench_bandwidth_mbps);
+                            sample, ccbench::Clock::now(), ccbench_trace_start);
                         for (double feature : features) {
                             const size_t remaining = message.size() - length;
                             const int written = snprintf(message.data() + length, remaining, " %.9g", feature);

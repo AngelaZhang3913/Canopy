@@ -10,7 +10,7 @@
 namespace ccbench {
 
 using Clock = std::chrono::steady_clock;
-using Features = std::array<double, 68>;
+using Features = std::array<double, 67>;
 
 struct TcpSample {
     uint32_t srtt_us;
@@ -33,9 +33,9 @@ bool read_tcp_sample(int socket_fd, TcpSample &sample);
 
 class FeatureHistory {
 public:
-    // ccBench columns 0–63, 65–67, and 76, in that order.
+    // ccBench columns 0, 2–63, 65–67, and 76, in that order.
     Features update(const TcpSample &sample, Clock::time_point now,
-                    Clock::time_point trace_start, double bandwidth_mbps);
+                    Clock::time_point trace_start);
 
 private:
     class RollingWindow {

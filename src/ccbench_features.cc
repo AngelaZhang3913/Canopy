@@ -53,7 +53,7 @@ double FeatureHistory::RollingWindow::get_max() const
 }
 
 Features FeatureHistory::update(const TcpSample &sample, Clock::time_point now,
-                                Clock::time_point trace_start, double bandwidth_mbps)
+                                Clock::time_point trace_start)
 {
     const double srtt = sample.srtt_us / 100000.0;
     const double rttvar = sample.rttvar_us / 1000.0;
@@ -112,8 +112,8 @@ Features FeatureHistory::update(const TcpSample &sample, Clock::time_point now,
     const double rolling_loss = loss_elapsed_us > 0.0 ? 8 * loss_bytes / loss_elapsed_us / 100.0 : 0.0;
 
     return {{
-        // 0–9: trace context and direct TCP fields.
-        std::chrono::duration<double>(now - trace_start).count(), bandwidth_mbps,
+        // 0, 2–9: elapsed time and direct TCP fields.
+        std::chrono::duration<double>(now - trace_start).count(),
         srtt, rttvar, sample.rto_us / 100000.0, sample.ato_us / 100000.0,
         sample.pacing_bytes_per_second / 12500000.0, delivery,
         double(sample.ssthresh), double(sample.congestion_state),

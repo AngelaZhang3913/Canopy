@@ -578,23 +578,23 @@ def main():
 
     # parameters from file
     params = Params(os.path.join(config.base_path, "params.json"))
-    scale_ccbench_observations = False
-    if os.environ.get("C3_CCBENCH_FEATURES") == "append":
+    use_ccbench = os.environ.get("C3_CCBENCH_FEATURES") == "append"
+    ccbench_suffix = "-scaled-ccbench67"
+    checkpoint_name = params.dict.get("ckptdir") or config.model_name
+    if config.eval and checkpoint_name.endswith("-ccbench68"):
+        parser.error("This checkpoint uses the previous 68-feature mode. Use a 67-feature checkpoint with this version.")
+    if config.eval and checkpoint_name.endswith(ccbench_suffix) and not use_ccbench:
+        parser.error("A 67-feature checkpoint requires C3_CCBENCH_FEATURES=append")
+    if use_ccbench:
         if not raw_reward_only or only_tcp or not params.dict["use_TCP"]:
             parser.error("ccBench append mode requires TCP observations and --reward_mode=raw with the Orca actor enabled")
-        scaled_suffix = "-scaled-ccbench68"
-        checkpoint_name = params.dict.get("ckptdir") or config.model_name
-        # Match the preprocessing of an existing checkpoint during evaluation.
-        scale_ccbench_observations = not config.eval or checkpoint_name.endswith(scaled_suffix)
         params.dict.update(
             input_dim=ORCA_TELEMETRY_DIM + CCBENCH_STATE_DIM,
             state_dim=CCBENCH_STATE_DIM,
             use_normalizer=False,
-            scale_ccbench_observations=scale_ccbench_observations,
         )
-        suffix = scaled_suffix if scale_ccbench_observations else "-ccbench68"
-        if not config.model_name.endswith(suffix):
-            config.model_name += suffix
+        if not config.model_name.endswith(ccbench_suffix):
+            config.model_name += ccbench_suffix
     print(f"params.dict['num_actors']: {params.dict['num_actors']}")
 
     if params.dict["single_actor_eval"]:
@@ -782,7 +782,7 @@ def main():
                 noise_exp=params.dict["noise_exp"],
                 use_original=use_original_model,
                 use_snt_model_wo_ibp=use_snt_model_wo_ibp,
-                guard_updates=scale_ccbench_observations,
+                guard_updates=use_ccbench,
             )
             # agent = Agent(s_dim, a_dim, batch_size=params.dict['batch_size'], summary=summary_writer,h1_shape=params.dict['h1_shape'],
             #             h2_shape=params.dict['h2_shape'],stddev=params.dict['stddev'],mem_size=params.dict['memsize'],gamma=params.dict['gamma'],
