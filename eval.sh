@@ -51,8 +51,20 @@ then
 
     del=10
 
-    source "$cur_dir/scripts/eval_queue_size.sh"
-    qs=$(eval_queue_packets "$downl" "$del" "$bdp_multiplier")
+    # Check if $downl has a bandwidth.
+    if [[ $downl == *"wired"* ]]
+    then
+        dl=`echo $downl | grep -oP 'wired[0-9]*\.?[0-9]+' | sed 's/wired//g'`
+    elif [[ $downl == *"bump"* ]] || [[ $downl == *"sawtooth"* ]] || [[ $downl == *"mountain"* ]]
+    then
+        dl=`echo $downl | grep -oP '\d+$'`
+    else
+        dl=30 # Most time steps are less than 30Mbps in the variable link traces.
+    fi
+
+    # Use qsize = bdp_multiplier*BDP
+    bdp=$(echo "2 * $dl * $del / 12.0" | bc -l)
+    qs=$(echo "$bdp_multiplier * $bdp" | bc -l | awk '{print int($1)}')
 
     echo "Start actor with actor_id=$act_id"
     ./actor_v2.sh \

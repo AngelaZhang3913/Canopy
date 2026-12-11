@@ -80,7 +80,6 @@ max_eval_actor_epochs=1
 seed=0
 
 fixed_bw_traces=("wired6" "wired12" "wired24" "wired48" "wired96" "wired192")
-source ./scripts/eval_queue_size.sh
 
 # Construct the runs array.
 runs=($(seq $start_run $end_run))
@@ -114,8 +113,10 @@ do
             
             echo "[INFO] Running evaluation for $trace."
 
+            dl=`echo $trace | grep -oP 'wired[0-9]*\.?[0-9]+' | sed 's/wired//g'`
             del=10
-            qs=$(eval_queue_packets "$trace" "$del" "$bdp_multiplier")
+            bdp=$(echo "2 * $dl * $del / 12.0" | bc -l)
+            qs=$(echo "$bdp_multiplier * $bdp" | bc -l | awk '{print int($1)}')
             
             # logfile_name="orca-$scheme-$down-$up-$latency-${period}-$qsize-${model_name}-${constraints_id}-${threshold}-${seed}"
             logfile_name="orca-cubic-$trace-wired192-10-20-$qs-${model_name}-${constraints_id}-${threshold}-0"
