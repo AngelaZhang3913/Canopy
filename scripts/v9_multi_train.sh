@@ -3,7 +3,7 @@
 # Default Parameters
 total_actors=32
 port_base=44444
-max_actor_epochs=50000
+max_actor_epochs=${C3_TRAIN_ACTOR_EPOCHS:-50000}
 max_eval_actor_epochs=1100
 original_model=0
 snt_model_wo_ibp=0
@@ -36,15 +36,20 @@ fi
 threshold=$(bc <<< "scale=2 ; $threshold_unscaled/100.0")
 
 
-# Preprocess params.json
-if [ ! -e ~/ConstrainedOrca/rl-module/params_distributed.json ]; then
-    echo "[ERROR] params_distributed.json is missing on this node. Please recheck and try again"
+# The tuning runner supplies a separate distributed config for each trial.
+export C3_TRAIN_PARAMS="${C3_TRAIN_PARAMS:-rl-module/params_distributed.json}"
+if [[ ! -f "$C3_TRAIN_PARAMS" || ! "$max_actor_epochs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[ERROR] Training requires a distributed config and a positive actor epoch budget." >&2
+    exit 1
+fi
+if [[ -n "${C3_TRIAL_ID:-}" && ! "$C3_TRIAL_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "[ERROR] Invalid C3_TRIAL_ID." >&2
     exit 1
 fi
 
 # All the v2 results were for empirical + raw reward.
-num_actors=`python3 -c "import json; f = open('rl-module/params_distributed.json'); data = json.load(f)['actor_ip']; f.close(); print(len(data))"`
-num_nodes=`python3 -c "import json; f = open('rl-module/params_distributed.json', 'r'); data = json.load(f)['actor_ip']; f.close(); num_nodes=len(set(map(lambda x: x.split(':')[0], data))); assert(num_nodes!=0); print(num_nodes)"`
+num_actors=`python3 -c "import json, sys; f = open(sys.argv[1]); data = json.load(f)['actor_ip']; f.close(); print(len(data))" "$C3_TRAIN_PARAMS"` || exit 1
+num_nodes=`python3 -c "import json, sys; f = open(sys.argv[1]); data = json.load(f)['actor_ip']; f.close(); num_nodes=len(set(map(lambda x: x.split(':')[0], data))); assert(num_nodes!=0); print(num_nodes)" "$C3_TRAIN_PARAMS"` || exit 1
 num_actors_per_node=`echo "$num_actors/$num_nodes" | bc`
 
 if [ -z "$num_actors" ] || [ -z "$num_nodes" ] || [ -z "$num_actors_per_node" ]; then
@@ -59,9 +64,17 @@ fi
 
 experiment_name="v9_actorNum${num_actors}_multi_lambda${lambda_}_ksymbolic${k_symbolic_components}_k${k}_${reward_mode}_threshold${threshold_unscaled}_seed${seed}_constraints_id${constraints_id}_xtwo${x2}"
 
+if [[ -n "${C3_TRIAL_ID:-}" ]]; then
+    experiment_name="$experiment_name-$C3_TRIAL_ID"
+fi
+
 rm -rfv ~/intermediate_checkpoints/
 
 # Run the training for only 1 session
 echo "About to start training session #1 at `date`"
 ./orca_v2_multi.sh 1 ${port_base} ${experiment_name} ${constraints_id} ${threshold} ${max_actor_epochs} ${x1} ${x2} ${lambda_} ${original_model} ${snt_model_wo_ibp} ${num_actors_per_node} ${k_symbolic_components} ${k} $reward_mode $seed ${cloudlab_username} 1
+status=$?
+if [[ -n "${C3_TRIAL_ID:-}" && "$status" -ne 0 ]]; then
+    exit "$status"
+fi
 echo "Done with training session #1 at `date`"

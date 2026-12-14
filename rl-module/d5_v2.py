@@ -585,6 +585,7 @@ def main():
         parser.error("This checkpoint uses the previous 68-feature mode. Use a 67-feature checkpoint with this version.")
     if config.eval and checkpoint_name.endswith(ccbench_suffix) and not use_ccbench:
         parser.error("A 67-feature checkpoint requires C3_CCBENCH_FEATURES=append")
+    bare_model_name = config.model_name
     if use_ccbench:
         if not raw_reward_only or only_tcp or not params.dict["use_TCP"]:
             parser.error("ccBench append mode requires TCP observations and --reward_mode=raw with the Orca actor enabled")
@@ -855,6 +856,8 @@ def main():
                     os.path.join(params.dict["ckptdir"], "checkpoint")
                 )
                 print("## checkpoint exists?:", isckpt)
+                if not isckpt and config.eval and os.environ.get("C3_EVAL_TRAIN_PARAMS"):
+                    raise FileNotFoundError(f"Missing tuning checkpoint: {params.dict['ckptdir']}")
                 if isckpt == False:
                     print(
                         "\n# # # # # # Warning ! ! ! No checkpoint is loaded, use random model! ! ! # # # # # #\n"
@@ -1187,6 +1190,14 @@ def main():
             evaluation_reward_and_state_log_f.close()
         
         training_log_f.close()
+        if os.environ.get("C3_TRIAL_ID"):
+            if config.eval:
+                print(f"Completed Orca evaluation: {config.trace_name}", flush=True)
+            else:
+                print(
+                    f"Completed Orca training: {bare_model_name}",
+                    flush=True,
+                )
 
 
 def learner_dequeue_thread(

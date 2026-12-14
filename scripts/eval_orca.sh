@@ -18,6 +18,10 @@ if [ "$#" -ne 8 ]; then
 fi
 
 if [[ -n "$(ls -A /mydata/log/ 2>/dev/null)" ]]; then
+    if [[ -n "${C3_EVAL_TRACE_LIST:-}" ]]; then
+        echo "[ERROR] /mydata/log is not empty. Preserve or move the existing results before tuning." >&2
+        exit 1
+    fi
     read -p "[WARN] [WARN] [WARN] /mydata/log not empty - do you want to continue? (yes/no): " response
     if [[ $response != "yes" ]]; then
         exit
@@ -84,50 +88,62 @@ fixed_bw_traces=("wired6" "wired12" "wired24" "wired48" "wired96" "wired192")
 # Construct the runs array.
 runs=($(seq $start_run $end_run))
 
-# Execute the experiments 5 times.
+if [[ -n "${C3_EVAL_TRACE_LIST:-}" ]]; then
+    mapfile -t traces < "$C3_EVAL_TRACE_LIST" || exit 1
+    if (( ${#traces[@]} == 0 )); then
+        echo "[ERROR] No tuning traces specified." >&2
+        exit 1
+    fi
+else
+    traces=($(ls "$trace_dir"))
+fi
+
+# Execute the requested runs.
 for run in ${runs[@]}
 do
     # Iterate over all traces in the trace directory.
-    for trace in $(ls $trace_dir)
+    for trace in "${traces[@]}"
     do
         # Check if the trace is a file.
         if [ -f "$trace_dir/$trace" ] && [ ! -L "$trace_dir/$trace" ]
         then
-            # If the trace is a fixed bandwidth trace, then run only if it is in the fixed_bw_traces list.
-            if [[ "$trace_dir" != *"sage_traces"* ]]; then
-                if [[ $trace == *"wired"* ]]
-                then
-                    if [[ ! " ${fixed_bw_traces[@]} " =~ " ${trace} " ]]
+            # The tuning driver supplies the exact validation set and requires a clean log directory.
+            if [[ -z "${C3_EVAL_TRACE_LIST:-}" ]]; then
+                # If the trace is a fixed bandwidth trace, then run only if it is in the fixed_bw_traces list.
+                if [[ "$trace_dir" != *"sage_traces"* ]]; then
+                    if [[ $trace == *"wired"* ]]
                     then
-                        echo "Skipping $trace. Fixed bandwidth trace not in traces of concern."
+                        if [[ ! " ${fixed_bw_traces[@]} " =~ " ${trace} " ]]
+                        then
+                            echo "Skipping $trace. Fixed bandwidth trace not in traces of concern."
+                            continue
+                        fi
+                    fi
+                else
+                    # if SAGE traces
+                    if [[ $trace == *"wired24000"* || $trace == *"wired48000"* ]]; then
+                        echo "Skipping $trace. We don't care about this one."
                         continue
                     fi
                 fi
-            else
-                # if SAGE traces
-                if [[ $trace == *"wired24000"* || $trace == *"wired48000"* ]]; then
-                    echo "Skipping $trace. We don't care about this one."
+
+                dl=`echo $trace | grep -oP 'wired[0-9]*\.?[0-9]+' | sed 's/wired//g'`
+                del=10
+                bdp=$(echo "2 * $dl * $del / 12.0" | bc -l)
+                qs=$(echo "$bdp_multiplier * $bdp" | bc -l | awk '{print int($1)}')
+
+                # logfile_name="orca-$scheme-$down-$up-$latency-${period}-$qsize-${model_name}-${constraints_id}-${threshold}-${seed}"
+                logfile_name="orca-cubic-$trace-wired192-10-20-$qs-${model_name}-${constraints_id}-${threshold}-0"
+
+                if [[ -e /mydata/log/down-${logfile_name} ]]; then
+                    echo "Trace $trace already processed. Skipping [/mydata/log/down-${logfile_name}]"
                     continue
+                else
+                    echo "Trace $trace not exists. Will run now."
                 fi
             fi
-            
+
             echo "[INFO] Running evaluation for $trace."
-
-            dl=`echo $trace | grep -oP 'wired[0-9]*\.?[0-9]+' | sed 's/wired//g'`
-            del=10
-            bdp=$(echo "2 * $dl * $del / 12.0" | bc -l)
-            qs=$(echo "$bdp_multiplier * $bdp" | bc -l | awk '{print int($1)}')
-            
-            # logfile_name="orca-$scheme-$down-$up-$latency-${period}-$qsize-${model_name}-${constraints_id}-${threshold}-${seed}"
-            logfile_name="orca-cubic-$trace-wired192-10-20-$qs-${model_name}-${constraints_id}-${threshold}-0"
-
-            if [[ -e /mydata/log/down-${logfile_name} ]]; then
-                echo "Trace $trace already processed. Skipping [/mydata/log/down-${logfile_name}]"
-                continue
-            else
-                echo "Trace $trace not exists. Will run now."
-            fi
-
             # Run evaluation.
             C3_TRACE_DIR=$trace_dir ./scripts/run_eval.sh \
                 $model_name \
@@ -141,6 +157,11 @@ do
                 $threshold \
                 $x2 \
                 $bdp_multiplier
+            status=$?
+            if [[ -n "${C3_EVAL_TRACE_LIST:-}" && "$status" -ne 0 ]]; then
+                echo "[ERROR] Evaluation failed for $trace (exit $status)." >&2
+                exit "$status"
+            fi
 
             echo "[INFO] Evaluation completed for $trace. Sleeping 5 seconds."
             sleep 5
@@ -150,9 +171,14 @@ do
     done
 
     # Copy result files from /mydata/log to the results directory.
-    mkdir -p ${results_dir}/run${run}
-    mv /mydata/log/* ${results_dir}/run${run}/
-    rm -rfv /mydata/log*
+    run_dir="$results_dir/run$run"
+    mkdir -p "$run_dir"
+    if [[ -n "${C3_EVAL_TRACE_LIST:-}" ]]; then
+        mv /mydata/log/* "$run_dir/" || exit 1
+    else
+        mv /mydata/log/* "$run_dir/"
+        rm -rfv /mydata/log*
+    fi
 
     # Also move the rl-module/evaluation_log/seed0 directory to the results directory.
     mv ./rl-module/evaluation_log/seed0 ${results_dir}/run${run}/evaluation_log

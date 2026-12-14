@@ -36,8 +36,28 @@ then
         only_tcp=0
     fi
 
-    sed "s/\"ckptdir\"\: \"\"/\"ckptdir\"\: \"$model_name\"/" $cur_dir/params_base_eval.json > "${dir}/params.json"
-    sed -i "s/\"memsize\"\: 2553600/\"memsize\"\: $memory_size/" "${dir}/params.json"
+    eval_train_params="${C3_EVAL_TRAIN_PARAMS:-$dir/train_dir/seed0/$model_name/training_params.json}"
+    if [[ -n "${C3_EVAL_TRAIN_PARAMS:-}" || -f "$eval_train_params" ]]; then
+        python3 - "$eval_train_params" "$cur_dir/params_base_eval.json" "$dir/params.json" "$model_name" "$memory_size" <<'PY_CONFIG' || exit 1
+import json
+import sys
+
+training_path, base, destination, model_name, memory_size = sys.argv[1:]
+with open(base) as config:
+    params = json.load(config)
+with open(training_path) as config:
+    training = json.load(config)
+for key in ("h1_shape", "h2_shape", "recurrent", "rec_dim"):
+    params[key] = training[key]
+params["ckptdir"] = model_name
+params["memsize"] = int(memory_size)
+with open(destination, "w") as config:
+    json.dump(params, config, indent=4)
+PY_CONFIG
+    else
+        sed "s/\"ckptdir\"\: \"\"/\"ckptdir\"\: \"$model_name\"/" $cur_dir/params_base_eval.json > "${dir}/params.json"
+        sed -i "s/\"memsize\"\: 2553600/\"memsize\"\: $memory_size/" "${dir}/params.json"
+    fi
     sudo killall -s9 python client orca-server-mahimahi_v2
 
     epoch=20
@@ -99,7 +119,7 @@ then
     for pid in $pids
     do
         echo "waiting for $pid"
-        wait $pid
+        wait "$pid" || actor_status=$?
     done
 
     #Bring down the learner and actors ...
@@ -119,3 +139,7 @@ fi
 # sed $cur_dir/params_base.json > "${dir}/params.json"
 # Make sure all are down ...
 sudo killall -s9 python client orca-server-mahimahi_v2
+
+if [[ -n "${C3_EVAL_TRAIN_PARAMS:-}" ]]; then
+    exit "${actor_status:-0}"
+fi

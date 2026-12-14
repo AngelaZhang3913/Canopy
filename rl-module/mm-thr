@@ -7,8 +7,11 @@ use POSIX;
 
 sub usage
 {
-  die qq{Usage: $0 MS_PER_BIN [filename]\n};
+  die qq{Usage: $0 [--stats-only] MS_PER_BIN [filename]\n};
 }
+
+my $stats_only = scalar @ARGV && $ARGV[0] eq q{--stats-only};
+shift @ARGV if $stats_only;
 
 if ( scalar @ARGV < 1 or scalar @ARGV > 2 ) {
   usage;
@@ -190,6 +193,8 @@ printf STDERR qq{Average capacity: %.2f Mbits/s\n}, $average_capacity;
 printf STDERR qq{Average throughput: %.2f Mbits/s (%.1f%% utilization)\n}, $average_throughput, 100.0 * $average_throughput / $average_capacity;
 printf STDERR qq{95th percentile per-packet queueing delay: %.0f ms\n}, $pp95;
 printf STDERR qq{Average per packet delay: %.0f ms\n}, $avg;
+
+exit 0 if $stats_only;
 
 # make graph
 my $earliest_bin = min( keys %arrivals, keys %capacity, keys %departures );

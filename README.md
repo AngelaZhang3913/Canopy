@@ -105,4 +105,26 @@ This repository contains code and documentation to train and evaluate `Canopy` m
 
 ## Plotting and analysis
 1. Use `source ~/venv/bin/activate && cd scripts && ./process_down_file.sh <result_dir>` to preprocess down files - if a file has already been processed, this script skips the file - so you can safely rerun it on the same eval_results directory if new files have been added.
-3. Use `cd ./scripts/plots/ && python3 plot_thr_delay.py ~/eval_results/deep_buffer_real_world/` to plot thr vs delay plots for the deep buffer model on real world traces. This script can plot multiple models in one figure as well - just give it a list of directories, and it will plot one line per directory. 
+3. Use `cd ./scripts/plots/ && python3 plot_thr_delay.py ~/eval_results/deep_buffer_real_world/` to plot thr vs delay plots for the deep buffer model on real world traces. This script can plot multiple models in one figure as well - just give it a list of directories, and it will plot one line per directory.
+
+## Tuning the raw ccBench67 model
+
+Run the Optuna driver on an idle CloudLab learner node with the configured actor nodes available. It runs one trial at a time, trains from scratch on the fixed-rate grid at 2× BDP, and scores variable-rate validation traces at 5× BDP. The first three queued trials compare hidden dimensions of 256×256, 512×256, and 512×512 at the baseline learning rates and batch size. Later trials also tune batch size and both learning rates.
+
+From `~/ConstrainedOrca` on node0, set up a separate Python environment for Optuna using Python 3.10 or newer:
+
+```bash
+python3 -m venv "$HOME/orca-optuna"
+"$HOME/orca-optuna/bin/python3" -m pip install optuna
+```
+
+Run the first two trials to verify the setup. The delay limit below is an example; replace it with your experiment's limit.
+
+```bash
+"$HOME/orca-optuna/bin/python3" scripts/tune_orca.py \
+  --study-name orca67-width \
+  --trace-dir "$HOME/traces/orca-validation" \
+  --output "$HOME/eval_results/orca67-width" \
+  --p95-limit-ms 50 \
+  --trials 2
+```

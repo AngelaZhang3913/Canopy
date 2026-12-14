@@ -31,10 +31,15 @@ if [ $# -eq 17 ] || [ $# -eq 18 ]; then
         fi
         ccbench_actor_env="C3_CCBENCH_FEATURES=append"
     fi
+    if [[ -n "${C3_TRIAL_ID:-}" ]]; then
+        ccbench_actor_env="$ccbench_actor_env C3_TRIAL_ID=$C3_TRIAL_ID"
+    fi
     if [ "$constraints_id" -eq 11 ]; then bdp_multiplier=5
     elif [ "$constraints_id" -eq 12 ]; then bdp_multiplier=0.5
     else bdp_multiplier=2
     fi
+
+    echo "Set training BDP multiplier: $bdp_multiplier"
 
     if [ $# -eq 18 ]; then
         training_session_idx=${18}
@@ -43,8 +48,9 @@ if [ $# -eq 17 ] || [ $# -eq 18 ]; then
         training_session_idx=-1
     fi
 
-    ACTOR_NODE_IPS=`python3 -c "import json; f = open('rl-module/params_distributed.json'); data = json.load(f)['actor_ip']; f.close(); node_ips=set(map(lambda x: x.split(':')[0], data)); assert(len(node_ips) == 16); print(' '.join(node_ips))"`
-    LEARNER_NODE_IP=`python3 -c "import json; f = open('rl-module/params_distributed.json'); learner_ip = json.load(f)['learner_ip']; f.close(); print(learner_ip.split(':')[0])"`
+    train_params="${C3_TRAIN_PARAMS:-rl-module/params_distributed.json}"
+    ACTOR_NODE_IPS=`python3 -c "import json, sys; f = open(sys.argv[1]); data = json.load(f)['actor_ip']; f.close(); node_ips=set(map(lambda x: x.split(':')[0], data)); assert(len(node_ips) == 16); print(' '.join(node_ips))" "$train_params"` || exit 1
+    LEARNER_NODE_IP=`python3 -c "import json, sys; f = open(sys.argv[1]); learner_ip = json.load(f)['learner_ip']; f.close(); print(learner_ip.split(':')[0])" "$train_params"` || exit 1
 
     echo "Make sure learner node and all actor nodes have no running processes before beginning..."
     echo "Found actor IPs: $ACTOR_NODE_IPS"
@@ -62,13 +68,24 @@ if [ $# -eq 17 ] || [ $# -eq 18 ]; then
 
     epoch=20
     
-    # Setup params.json on all nodes.
-    
-    sed "s/\"memsize\"\: 2553600/\"memsize\"\: $memory_size/" ~/ConstrainedOrca/rl-module/params_distributed.json > ~/ConstrainedOrca/rl-module/params.json
+    # Generate and distribute the effective training settings.
+    python3 - "$train_params" "$dir/params.json" "$memory_size" <<'PY_CONFIG' || exit 1
+import json
+import sys
+
+source, destination, memory_size = sys.argv[1:]
+with open(source) as config:
+    params = json.load(config)
+if params["memsize"] == 2553600:
+    params["memsize"] = int(memory_size)
+with open(destination, "w") as config:
+    json.dump(params, config, indent=4)
+PY_CONFIG
 
     for actor_ip in $ACTOR_NODE_IPS; do
         echo "Pushing params.json to $actor_ip"
-        scp -o StrictHostKeyChecking=no ~/ConstrainedOrca/rl-module/params.json $cloudlab_username@$actor_ip:~/ConstrainedOrca/rl-module/params.json
+        scp -o StrictHostKeyChecking=no "$dir/params.json" \
+            "$cloudlab_username@$actor_ip:~/ConstrainedOrca/rl-module/params.json" || exit 1
     done
 
     #Bring up the learner:
@@ -184,8 +201,8 @@ if [ $# -eq 17 ] || [ $# -eq 18 ]; then
 
                for qs in $qs_arr
                do
-                   actor_ip_addr=`python3 -c "import json; f = open('rl-module/params_distributed.json'); data = json.load(f)['actor_ip']; f.close(); print(data[$act_id].split(':')[0])"` || true 2> /dev/null
-                   actor_port=`python3 -c "import json; f = open('rl-module/params_distributed.json'); data = json.load(f)['actor_ip']; f.close(); print(data[$act_id].split(':')[1])"` || true 2> /dev/null
+                   actor_ip_addr=`python3 -c "import json; f = open('rl-module/params.json'); data = json.load(f)['actor_ip']; f.close(); print(data[$act_id].split(':')[0])"` || true 2> /dev/null
+                   actor_port=`python3 -c "import json; f = open('rl-module/params.json'); data = json.load(f)['actor_ip']; f.close(); print(data[$act_id].split(':')[1])"` || true 2> /dev/null
 
                    if [ -z "$actor_ip_addr" ]; then
                       echo "It looks like $act_id does not exist in params.json"
@@ -236,6 +253,23 @@ if [ $# -eq 17 ] || [ $# -eq 18 ]; then
         fi
        done
        
+       if [[ -n "${C3_TRIAL_ID:-}" ]]; then
+           completed_actors=0
+           for actor_ip in $ACTOR_NODE_IPS; do
+               # d5_v2 emits this only after completing the actor's epoch budget.
+               count=$(ssh -o StrictHostKeyChecking=no "$cloudlab_username@$actor_ip" \
+                   "grep -hFx 'Completed Orca training: $model_name' ~/actor_logs/actor_* | wc -l")
+               if [[ "$count" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; then
+                   completed_actors=$((completed_actors + count))
+               fi
+               echo "[TRAIN] Completed actors on $actor_ip: ${count:-unknown}"
+           done
+           echo "[TRAIN] Completed $completed_actors/$((num_actors * 16)) actors."
+           if (( completed_actors != num_actors * 16 )); then
+               trial_status=1
+           fi
+       fi
+
        # Kill the learner
        echo "Killing the learner ..."
        sudo kill -s15 $lpid
@@ -256,3 +290,7 @@ fi
 
 # Make sure all are down ...
 sudo killall -s9 python client orca-server-mahimahi orca-server-mahimahi_v2
+
+if [[ -n "${C3_TRIAL_ID:-}" ]]; then
+    exit "${trial_status:-0}"
+fi
